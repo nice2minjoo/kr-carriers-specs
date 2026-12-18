@@ -1,13 +1,16 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
+
+import fitz
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from carrier_specs.ui import APP_NAME, CarrierSpecsApp
+from carrier_specs.ui import APP_NAME, CarrierSpecsApp, _find_password_protected_pdf
 
 
 class UiTests(unittest.TestCase):
@@ -30,6 +33,52 @@ class UiTests(unittest.TestCase):
             ))
         finally:
             window.close()
+
+    def test_password_protected_pdf_is_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            protected = os.path.join(directory, "protected.pdf")
+            with fitz.open() as pdf:
+                page = pdf.new_page()
+                page.insert_text((72, 72), "Protected document")
+                pdf.save(
+                    protected,
+                    encryption=fitz.PDF_ENCRYPT_AES_256,
+                    owner_pw="secret",
+                    user_pw="secret",
+                )
+
+            found = _find_password_protected_pdf(Path(directory))
+
+        self.assertEqual(found.name, "protected.pdf")
+
+    def test_start_prompts_for_pdf_password_and_passes_it_to_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            protected = os.path.join(directory, "protected.pdf")
+            with fitz.open() as pdf:
+                pdf.new_page()
+                pdf.save(
+                    protected,
+                    encryption=fitz.PDF_ENCRYPT_AES_256,
+                    owner_pw="secret",
+                    user_pw="secret",
+                )
+
+            window = CarrierSpecsApp()
+            window.source_edit.setText(directory)
+            window.output_edit.setText(directory)
+            try:
+                with mock.patch("carrier_specs.ui._save_settings"), \
+                     mock.patch("carrier_specs.ui.PipelineWorker.start"), \
+                     mock.patch(
+                         "carrier_specs.ui.QInputDialog.getText",
+                         return_value=("secret", True),
+                     ) as get_text:
+                    window._start()
+
+                    self.assertTrue(get_text.called)
+                    self.assertEqual(window.worker.pdf_password, "secret")
+            finally:
+                window.close()
 
     def test_default_window_height_fits_the_full_layout(self):
         window = CarrierSpecsApp()

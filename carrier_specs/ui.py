@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import fitz
 from PySide6.QtCore import QThread, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -85,17 +87,35 @@ def _save_settings(settings: Dict[str, str]) -> None:
     os.replace(str(temporary), str(path))
 
 
+def _find_password_protected_pdf(source: Path) -> Optional[Path]:
+    for path in sorted(source.rglob("*.pdf"), key=lambda item: str(item).lower()):
+        try:
+            with fitz.open(str(path)) as document:
+                if document.needs_pass:
+                    return path
+        except Exception:
+            continue
+    return None
+
+
 class PipelineWorker(QThread):
     progress = Signal(int, int, str)
     log_message = Signal(str)
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, source: str, output: str, tesseract: str) -> None:
+    def __init__(
+        self,
+        source: str,
+        output: str,
+        tesseract: str,
+        pdf_password: str = "",
+    ) -> None:
         super().__init__()
         self.source = source
         self.output = output
         self.tesseract = tesseract
+        self.pdf_password = pdf_password
 
     def run(self) -> None:
         try:
@@ -106,6 +126,7 @@ class PipelineWorker(QThread):
                 OCR_LANGUAGE,
                 on_progress=self.progress.emit,
                 on_log=self.log_message.emit,
+                pdf_password=self.pdf_password,
             )
             self.completed.emit(report)
         except Exception as exc:
@@ -376,6 +397,23 @@ class CarrierSpecsApp(QMainWindow):
         if not Path(source).is_dir():
             QMessageBox.warning(self, APP_NAME, "문서 원본 폴더가 존재하지 않습니다.")
             return
+
+        pdf_password = ""
+        protected_pdf = _find_password_protected_pdf(Path(source))
+        if protected_pdf is not None:
+            pdf_password, accepted = QInputDialog.getText(
+                self,
+                APP_NAME,
+                "암호화된 PDF 파일이 있습니다.\n{}\n\n문서 암호를 입력하세요:"
+                .format(protected_pdf.name),
+                QLineEdit.EchoMode.Password,
+            )
+            if not accepted:
+                return
+            if not pdf_password:
+                QMessageBox.warning(self, APP_NAME, "문서 암호를 입력하세요.")
+                return
+
         try:
             _save_settings({
                 "source_dir": source,
@@ -395,7 +433,12 @@ class CarrierSpecsApp(QMainWindow):
         self.status_label.setText("처리 준비 중...")
         self._append_log("\n새 작업 시작")
 
-        self.worker = PipelineWorker(source, output, self.tesseract_path)
+        self.worker = PipelineWorker(
+            source,
+            output,
+            self.tesseract_path,
+            pdf_password,
+        )
         self.worker.progress.connect(self._on_progress)
         self.worker.log_message.connect(self._append_log)
         self.worker.completed.connect(self._show_report)

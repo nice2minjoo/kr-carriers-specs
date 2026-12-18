@@ -33,9 +33,10 @@ powershell -ExecutionPolicy Bypass -File .\build_package.ps1
 1. **문서 원본 폴더**에서 OneDrive 동기화 폴더(또는 그 안의 규격서 폴더)를 선택합니다. 하위 폴더의 PDF·Word 파일도 검색합니다.
 2. **결과 저장 폴더**를 선택합니다. 원본과 다른 로컬 폴더를 권장합니다.
 3. 스캔 PDF가 있으면 Tesseract 실행 파일과 OCR 언어(`kor+eng`)를 확인합니다.
-4. **변환 및 DB 생성**을 누르고 진행 상태, 경과 시간, 로그를 확인합니다. 작업이 끝나면 완료 요약과 진행 내역에서 총 소요 시간을 확인할 수 있습니다.
+4. **변환 및 DB 생성**을 누릅니다. 암호화된 PDF가 있으면 문서 암호 입력 창이 열리며, 입력한 암호는 해당 실행의 모든 암호화 PDF에 적용됩니다.
+5. 진행 상태, 경과 시간, 로그를 확인합니다. 작업이 끝나면 완료 요약과 진행 내역에서 총 소요 시간을 확인할 수 있습니다.
 
-마지막으로 선택한 폴더와 OCR 설정은 Windows 사용자 프로필의 `AppData\Local\CarrierSpecsTool\settings.json`에 저장됩니다.
+마지막으로 선택한 폴더와 OCR 설정은 Windows 사용자 프로필의 `AppData\Local\CarrierSpecsTool\settings.json`에 저장됩니다. 문서 암호는 저장하지 않습니다.
 
 ## 생성 결과
 
