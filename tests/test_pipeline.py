@@ -268,6 +268,29 @@ class PipelineTests(unittest.TestCase):
         text = result["pages"][0]["text"]
         self.assertLess(text.index("Second visually"), text.index("First visually"))
 
+    def test_encrypted_pdf_accepts_password_and_rejects_wrong_password(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pdf_path = Path(directory) / "protected.pdf"
+            password = "carrier-specs"
+            with fitz.open() as pdf:
+                page = pdf.new_page()
+                page.insert_text(
+                    (72, 72),
+                    "This protected PDF contains enough native text to avoid OCR extraction.",
+                )
+                pdf.save(
+                    str(pdf_path),
+                    encryption=fitz.PDF_ENCRYPT_AES_256,
+                    owner_pw=password,
+                    user_pw=password,
+                )
+
+            result = _extract_pdf(pdf_path, "", "kor+eng", password)
+            with self.assertRaisesRegex(DocumentProcessingError, "암호가 올바르지"):
+                _extract_pdf(pdf_path, "", "kor+eng", "wrong-password")
+
+        self.assertIn("protected PDF", result["pages"][0]["text"])
+
     def test_blank_page_is_preserved_without_ocr(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "blank.pdf"

@@ -142,7 +142,12 @@ def _ocr_page(page: Any, tesseract_path: str, language: str, full: bool) -> str:
         ) from exc
 
 
-def _extract_pdf(path: Path, tesseract_path: str, ocr_language: str) -> Dict[str, Any]:
+def _extract_pdf(
+    path: Path,
+    tesseract_path: str,
+    ocr_language: str,
+    password: str = "",
+) -> Dict[str, Any]:
     pages = []
     try:
         document = fitz.open(str(path))
@@ -150,8 +155,11 @@ def _extract_pdf(path: Path, tesseract_path: str, ocr_language: str) -> Dict[str
         raise DocumentProcessingError("PDF를 열 수 없습니다: {}".format(exc)) from exc
 
     with document:
-        if document.is_encrypted:
-            raise DocumentProcessingError("암호화된 PDF는 처리할 수 없습니다.")
+        if document.needs_pass:
+            if not password:
+                raise DocumentProcessingError("암호화된 PDF 문서의 암호가 필요합니다.")
+            if document.authenticate(password) <= 0:
+                raise DocumentProcessingError("PDF 문서 암호가 올바르지 않습니다.")
         if document.page_count == 0:
             raise DocumentProcessingError("페이지가 없는 PDF입니다.")
 
@@ -206,9 +214,14 @@ def _extract_pdf(path: Path, tesseract_path: str, ocr_language: str) -> Dict[str
     return {"cache_version": CACHE_VERSION, "pages": pages}
 
 
-def _extract_document(path: Path, tesseract_path: str, ocr_language: str) -> Dict[str, Any]:
+def _extract_document(
+    path: Path,
+    tesseract_path: str,
+    ocr_language: str,
+    pdf_password: str = "",
+) -> Dict[str, Any]:
     if path.suffix.lower() == ".pdf":
-        return _extract_pdf(path, tesseract_path, ocr_language)
+        return _extract_pdf(path, tesseract_path, ocr_language, pdf_password)
 
     powershell = shutil.which("powershell.exe")
     if not powershell:
@@ -551,6 +564,7 @@ def run_pipeline(
     ocr_language: str = "kor+eng",
     on_progress: Optional[ProgressCallback] = None,
     on_log: Optional[LogCallback] = None,
+    pdf_password: str = "",
 ) -> Dict[str, Any]:
     source = Path(source_dir).expanduser().resolve()
     output = Path(output_dir).expanduser().resolve()
@@ -593,13 +607,17 @@ def run_pipeline(
             if cache_path.is_file():
                 cached = json.loads(cache_path.read_text(encoding="utf-8"))
                 if cached.get("cache_version") != CACHE_VERSION:
-                    cached = _extract_document(file_path, tesseract_path, ocr_language)
+                    cached = _extract_document(
+                        file_path, tesseract_path, ocr_language, pdf_password
+                    )
                     _write_json(cache_path, cached)
                 else:
                     if on_log:
                         on_log("  기존 추출 캐시 재사용")
             else:
-                cached = _extract_document(file_path, tesseract_path, ocr_language)
+                cached = _extract_document(
+                    file_path, tesseract_path, ocr_language, pdf_password
+                )
                 _write_json(cache_path, cached)
 
             safe_name = "{}{}-{}".format(file_path.stem, format_key, sha256[:12])
