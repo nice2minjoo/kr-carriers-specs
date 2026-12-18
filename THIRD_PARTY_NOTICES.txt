@@ -1,0 +1,29 @@
+Third-party components bundled with CarrierSpecsTool
+
+Python
+  Python Software Foundation License
+  https://docs.python.org/3/license.html
+
+PyMuPDF
+  AGPL-3.0-or-later or a commercial license
+  https://pymupdf.readthedocs.io/en/latest/about.html#license-and-copyright
+  Review the applicable license terms before distributing this application.
+
+Qt for Python (PySide6 Essentials)
+  LGPL-3.0, GPL-3.0, or a commercial license
+  https://doc.qt.io/qtforpython-6/licenses.html
+
+Tesseract OCR
+  Apache-2.0
+  https://github.com/tesseract-ocr/tesseract/blob/main/LICENSE
+
+Tesseract tessdata_best language models
+  Apache-2.0
+  https://github.com/tesseract-ocr/tessdata_best
+
+PyInstaller
+  GPL-2.0-or-later with a bootloader exception
+  https://pyinstaller.org/en/stable/license.html
+
+Additional license texts for selected bundled components are placed in the
+installed application's licenses folder.
