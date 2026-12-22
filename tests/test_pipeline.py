@@ -78,25 +78,21 @@ class PipelineTests(unittest.TestCase):
             with closing(sqlite3.connect(str(database))) as connection:
                 result = connection.execute(
                     """
-                    SELECT c.doc_id, c.page_start, c.content
-                    FROM chunks_fts f
-                    JOIN chunks c ON c.chunk_id = f.chunk_id
+                    SELECT c.document_id, c.page_number, c.text
+                    FROM chunks_fts
+                    JOIN chunks c ON c.id = chunks_fts.rowid
                     WHERE chunks_fts MATCH '검색어'
                     """
                 ).fetchone()
-                page = connection.execute(
-                    """
-                    SELECT raw_content, normalized_content, used_ocr
-                    FROM pages WHERE doc_id = ? AND page_number = ?
-                    """,
-                    ("b" * 64, 7),
+                document = connection.execute(
+                    "SELECT id, path, carrier, source_path FROM documents"
                 ).fetchone()
 
         self.assertIsNotNone(result)
-        self.assertEqual(result[0], "b" * 64)
+        self.assertEqual(result[0], 1)
         self.assertEqual(result[1], 7)
         self.assertEqual(result[2], "시험 규격 검색어 123")
-        self.assertEqual(page, ("시험 규격\n검색어 123", "시험 규격 검색어 123", 0))
+        self.assertEqual(document, (1, "통신사/시험 규격.md", "KT", "통신사/시험 규격.pdf"))
 
     def test_run_pipeline_creates_outputs_for_native_text_pdf(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -119,7 +115,8 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(report["database_updated"])
             self.assertEqual(report["processed_count"], 1)
             progress.assert_called_with(1, 1, "완료")
-            self.assertTrue((output / "specs.sqlite3").is_file())
+            self.assertTrue(Path(report["database_path"]).is_file())
+            self.assertRegex(Path(report["database_path"]).name, r"^specs_\d{8}_\d{6}\.sqlite3$")
             markdown_files = list((output / "markdown").glob("*.md"))
             self.assertEqual(len(markdown_files), 1)
             markdown = markdown_files[0].read_text(encoding="utf-8")
@@ -160,11 +157,11 @@ class PipelineTests(unittest.TestCase):
             structured = json.loads(structured_files[0].read_text(encoding="utf-8"))
             self.assertEqual(structured["carrier"], "skt")
             self.assertEqual(structured["source_path"], "SK/subfolder/spec.pdf")
-            with closing(sqlite3.connect(str(output / "specs.sqlite3"))) as connection:
+            with closing(sqlite3.connect(report["database_path"])) as connection:
                 document = connection.execute(
                     "SELECT carrier, source_path FROM documents"
                 ).fetchone()
-            self.assertEqual(document, ("skt", "SK/subfolder/spec.pdf"))
+            self.assertEqual(document, ("SKT", "SK/subfolder/spec.pdf"))
 
     def test_word_files_use_temporary_pdf_and_reuse_cache(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -203,13 +200,13 @@ class PipelineTests(unittest.TestCase):
             markdown = list((output / "markdown" / "KT").glob("*.md"))
             self.assertEqual(len(markdown), 2)
             self.assertFalse(list(output.rglob("*.pdf")))
-            with closing(sqlite3.connect(str(output / "specs.sqlite3"))) as connection:
+            with closing(sqlite3.connect(report["database_path"])) as connection:
                 rows = connection.execute(
-                    "SELECT d.source_path, d.carrier, c.page_start, c.content "
-                    "FROM documents d JOIN chunks c ON c.doc_id = d.doc_id ORDER BY d.source_path"
+                    "SELECT d.source_path, d.carrier, c.page_number, c.text "
+                    "FROM documents d JOIN chunks c ON c.document_id = d.id ORDER BY d.source_path"
                 ).fetchall()
             self.assertEqual([row[:3] for row in rows], [
-                ("KT/spec.doc", "kt", 1), ("KT/spec.docx", "kt", 1),
+                ("KT/spec.doc", "KT", 1), ("KT/spec.docx", "KT", 1),
             ])
             self.assertTrue(all("Word document" in row[3] for row in rows))
 
@@ -418,6 +415,94 @@ class PipelineTests(unittest.TestCase):
                 count = connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
         self.assertEqual(count, 2)
 
+    def test_database_supports_existing_mcp_server_queries(self):
+        document = {
+            "doc_id": "b" * 64,
+            "sha256": "a" * 64,
+            "title": "시험 규격",
+            "path": "KT/시험 규격.md",
+            "source_path": "KT/시험 규격.pdf",
+            "carrier": "kt",
+            "modified": "2026-01-01",
+            "status": "native",
+            "size_bytes": 123,
+            "pages": [{
+                "page": 7,
+                "text": "VoLTE bearer configuration specification",
+                "normalized_text": "VoLTE bearer configuration specification",
+                "used_ocr": False,
+            }],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "carrier_specs.sqlite"
+            _build_database(database, [document])
+            with closing(sqlite3.connect(str(database))) as connection:
+                search = connection.execute(
+                    """
+                    SELECT d.title, d.carrier, d.path, c.page_number, c.text
+                    FROM chunks c
+                    JOIN documents d ON d.id = c.document_id
+                    WHERE c.text LIKE ?
+                    LIMIT 8
+                    """,
+                    ("%VoLTE%",),
+                ).fetchone()
+                listed = connection.execute(
+                    "SELECT title, carrier, path, pages, modified, duplicate_group, keep "
+                    "FROM documents"
+                ).fetchone()
+                page = connection.execute(
+                    """
+                    SELECT text FROM chunks
+                    WHERE document_id = (
+                        SELECT id FROM documents WHERE path = ?
+                    ) AND page_number = ?
+                    """,
+                    ("KT/시험 규격.md", 7),
+                ).fetchone()
+
+        self.assertEqual(search[0:4], ("시험 규격", "KT", "KT/시험 규격.md", 7))
+        self.assertEqual(listed[0:3], ("시험 규격", "KT", "KT/시험 규격.md"))
+        self.assertIn("VoLTE", page[0])
+
+    def test_rebuilding_database_does_not_accumulate_rows_or_file_size(self):
+        document = {
+            "doc_id": "b" * 64,
+            "sha256": "a" * 64,
+            "title": "시험 규격",
+            "source_path": "KT/spec.pdf",
+            "carrier": "kt",
+            "modified": "2026-01-01",
+            "status": "native",
+            "pages": [{
+                "page": 1,
+                "text": "반복 생성해도 동일한 문서와 청크만 유지합니다.",
+                "normalized_text": "반복 생성해도 동일한 문서와 청크만 유지합니다.",
+                "used_ocr": False,
+            }],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "specs.sqlite3"
+            _build_database(database, [document])
+            first_size = database.stat().st_size
+            _build_database(database, [document])
+            second_size = database.stat().st_size
+            with closing(sqlite3.connect(str(database))) as connection:
+                counts = (
+                    connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0],
+                    connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
+                )
+                shadow_tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE name LIKE 'chunks_fts_%'"
+                    )
+                }
+
+        self.assertEqual(counts, (1, 1))
+        self.assertEqual(second_size, first_size)
+        self.assertNotIn("chunks_fts_content", shadow_tables)
+
     def test_failed_pdf_does_not_replace_existing_database(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -444,6 +529,69 @@ class PipelineTests(unittest.TestCase):
             report = run_pipeline(str(source), str(output), on_log=log)
             self.assertFalse(report["database_updated"])
             self.assertTrue(any("DB를 생성하지 않았습니다" in call.args[0] for call in log.call_args_list))
+
+    def test_partial_database_is_created_when_some_documents_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, output = root / "source", root / "output"
+            source.mkdir()
+            with fitz.open() as pdf:
+                page = pdf.new_page()
+                page.insert_text(
+                    (72, 72),
+                    "This native text specification contains enough text for extraction.",
+                )
+                pdf.save(str(source / "valid.pdf"))
+            (source / "broken.pdf").write_bytes(b"not a PDF")
+
+            log = mock.Mock()
+            report = run_pipeline(str(source), str(output), on_log=log)
+
+            self.assertTrue(report["database_updated"])
+            self.assertEqual(report["processed_count"], 1)
+            self.assertEqual(len(report["errors"]), 1)
+            self.assertTrue(Path(report["database_path"]).is_file())
+            self.assertTrue(any("부분 DB를 생성" in call.args[0] for call in log.call_args_list))
+            with closing(sqlite3.connect(report["database_path"])) as connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0], 1)
+
+            first_snapshot = Path(report["database_path"])
+            (source / "second.pdf").write_bytes((source / "valid.pdf").read_bytes())
+            with mock.patch(
+                "carrier_specs.pipeline.new_database_path",
+                return_value=output / "specs_20260101_120001.sqlite3",
+            ):
+                next_report = run_pipeline(str(source), str(output), on_log=log)
+            self.assertTrue(next_report["database_updated"])
+            self.assertEqual(next_report["excluded_count"], 1)
+            self.assertTrue(first_snapshot.is_file())
+
+    def test_successive_runs_create_new_database_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, output = root / "source", root / "output"
+            source.mkdir()
+            with fitz.open() as pdf:
+                page = pdf.new_page()
+                page.insert_text(
+                    (72, 72),
+                    "This native text specification contains enough text for extraction.",
+                )
+                pdf.save(str(source / "spec.pdf"))
+
+            first = run_pipeline(str(source), str(output))
+            first_path = Path(first["database_path"])
+            first_bytes = first_path.read_bytes()
+            with mock.patch(
+                "carrier_specs.pipeline.new_database_path",
+                return_value=output / "specs_20260101_120000.sqlite3",
+            ):
+                second = run_pipeline(str(source), str(output))
+
+            self.assertTrue(first_path.is_file())
+            self.assertTrue(Path(second["database_path"]).is_file())
+            self.assertNotEqual(first_path, Path(second["database_path"]))
+            self.assertEqual(first_path.read_bytes(), first_bytes)
 
     def test_scanned_page_without_tesseract_does_not_replace_database(self):
         with tempfile.TemporaryDirectory() as directory:

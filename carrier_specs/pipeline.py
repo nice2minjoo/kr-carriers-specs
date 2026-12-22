@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import fitz
 
+from .admin import latest_database, new_database_path
 
 CACHE_VERSION = 4
 MIN_NATIVE_TEXT_LENGTH = 40
@@ -421,13 +422,12 @@ def _build_markdown(
     return "\n".join(parts)
 
 
-def _database_chunks(document: Dict[str, Any]) -> List[Tuple[str, str, Optional[int], Optional[int], str]]:
+def _database_chunks(document: Dict[str, Any]) -> List[Tuple[Optional[int], str]]:
     chunks = []
     for page in document["pages"]:
         content_text = page.get("normalized_text", page["text"])
-        for part_number, content in enumerate(_split_text(content_text), start=1):
-            chunk_id = "{}-{}-{}".format(document["doc_id"][:16], page["page"], part_number)
-            chunks.append((chunk_id, document["doc_id"], page["page"], page["page"], content))
+        if content_text.strip():
+            chunks.append((page["page"], content_text))
     return chunks
 
 
@@ -445,39 +445,35 @@ def _build_database(target: Path, documents: List[Dict[str, Any]]) -> int:
         connection.executescript(
             """
             CREATE TABLE documents (
-                doc_id TEXT PRIMARY KEY,
+                id INTEGER PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
                 title TEXT NOT NULL,
-                source_path TEXT NOT NULL,
-                sha256 TEXT NOT NULL,
                 carrier TEXT NOT NULL,
+                source_path TEXT,
                 modified TEXT NOT NULL,
                 status TEXT NOT NULL,
-                page_count INTEGER,
+                pages INTEGER,
+                size_bytes INTEGER,
+                chars INTEGER,
+                duplicate_group TEXT,
+                keep INTEGER,
+                sha256 TEXT NOT NULL,
                 ocr_page_count INTEGER NOT NULL,
                 updated_at TEXT NOT NULL
             );
             CREATE TABLE chunks (
-                chunk_id TEXT PRIMARY KEY,
-                doc_id TEXT NOT NULL REFERENCES documents(doc_id),
-                page_start INTEGER,
-                page_end INTEGER,
-                content TEXT NOT NULL
-            );
-            CREATE TABLE pages (
-                doc_id TEXT NOT NULL REFERENCES documents(doc_id),
+                id INTEGER PRIMARY KEY,
+                document_id INTEGER NOT NULL REFERENCES documents(id),
                 page_number INTEGER,
-                raw_content TEXT NOT NULL,
-                normalized_content TEXT NOT NULL,
-                used_ocr INTEGER NOT NULL,
-                PRIMARY KEY (doc_id, page_number)
+                text TEXT NOT NULL
             );
-            CREATE INDEX chunks_doc_id_idx ON chunks(doc_id);
+            CREATE INDEX documents_carrier_title ON documents(carrier, title);
+            CREATE INDEX chunks_document_page ON chunks(document_id, page_number);
             CREATE VIRTUAL TABLE chunks_fts USING fts5(
-                chunk_id UNINDEXED,
-                doc_id UNINDEXED,
-                page_start UNINDEXED,
-                page_end UNINDEXED,
-                content
+                text,
+                content='chunks',
+                content_rowid='id',
+                tokenize='trigram'
             );
             """
         )
@@ -485,60 +481,48 @@ def _build_database(target: Path, documents: List[Dict[str, Any]]) -> int:
         now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
         chunk_count = 0
         for document in documents:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 INSERT INTO documents (
-                    doc_id, title, source_path, sha256, carrier, modified, status,
-                    page_count, ocr_page_count, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    path, title, carrier, source_path, modified, status, pages,
+                    size_bytes, chars, duplicate_group, keep, sha256,
+                    ocr_page_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    document["doc_id"],
+                    document.get(
+                        "path",
+                        Path(document["source_path"]).with_suffix(".md").as_posix(),
+                    ),
                     document["title"],
+                    {"skt": "SKT", "kt": "KT", "lgu": "LGU+"}.get(
+                        document["carrier"], document["carrier"]
+                    ),
                     document["source_path"],
-                    document["sha256"],
-                    document["carrier"],
                     document["modified"],
                     document["status"],
                     len(document["pages"]) if all(page["page"] is not None for page in document["pages"]) else None,
+                    document.get("size_bytes"),
+                    sum(len(page["text"]) for page in document["pages"]),
+                    None,
+                    None,
+                    document["sha256"],
                     sum(1 for page in document["pages"] if page["used_ocr"]),
                     now,
                 ),
             )
-            connection.executemany(
-                """
-                INSERT INTO pages (
-                    doc_id, page_number, raw_content, normalized_content, used_ocr
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        document["doc_id"],
-                        page["page"],
-                        page["text"],
-                        page.get("normalized_text", page["text"]),
-                        int(page["used_ocr"]),
-                    )
-                    for page in document["pages"]
-                ],
-            )
+            document_id = cursor.lastrowid
             chunks = _database_chunks(document)
             connection.executemany(
                 """
-                INSERT INTO chunks (chunk_id, doc_id, page_start, page_end, content)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO chunks (document_id, page_number, text)
+                VALUES (?, ?, ?)
                 """,
-                chunks,
-            )
-            connection.executemany(
-                """
-                INSERT INTO chunks_fts (chunk_id, doc_id, page_start, page_end, content)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                chunks,
+                [(document_id, page_number, text) for page_number, text in chunks],
             )
             chunk_count += len(chunks)
 
+        connection.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')")
         connection.commit()
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":
@@ -630,7 +614,9 @@ def run_pipeline(
                     (relative_path + "\0" + sha256).encode("utf-8")
                 ).hexdigest(),
                 "sha256": sha256,
+                "path": (Path("markdown") / relative_source_path.parent / (safe_name + ".md")).as_posix(),
                 "title": file_path.stem,
+                "size_bytes": file_path.stat().st_size,
                 "source_path": relative_path,
                 "carrier": _carrier_for_path(relative_path),
                 "modified": datetime.fromtimestamp(file_path.stat().st_mtime).date().isoformat(),
@@ -674,21 +660,31 @@ def run_pipeline(
             if on_progress:
                 on_progress(index, len(source_files), relative_path)
 
-    database_path = output / "specs.sqlite3"
+    existing_database = latest_database(output)
+    database_path = existing_database
     chunk_count = None
-    if not errors:
+    if documents:
+        database_path = new_database_path(output)
         if on_log:
-            on_log("DB 생성 및 무결성 검사 중...")
+            if errors:
+                on_log(
+                    "오류가 있는 문서를 제외하고 부분 DB를 생성합니다 "
+                    "(성공: {}, 제외: {}).".format(len(documents), len(errors))
+                )
+            else:
+                on_log("DB 생성 및 무결성 검사 중...")
         try:
             chunk_count = _build_database(database_path, documents)
             if on_log:
                 on_log("DB 갱신 완료: {}".format(database_path))
         except Exception as exc:
-            errors.append({"file": "specs.sqlite3", "message": str(exc)})
+            errors.append({"file": database_path.name, "message": str(exc)})
+            if existing_database.is_file():
+                database_path = existing_database
             if on_log:
                 on_log("DB 생성 실패: {}".format(exc))
     elif on_log:
-        if database_path.is_file():
+        if existing_database.is_file():
             on_log("오류가 있어 기존 DB를 유지했습니다. 오류를 해결한 뒤 다시 실행하세요.")
         else:
             on_log("오류가 있어 DB를 생성하지 않았습니다. 오류를 해결한 뒤 다시 실행하세요.")
@@ -700,8 +696,9 @@ def run_pipeline(
         "document_count": len(source_files),
         "pdf_count": sum(1 for path in source_files if path.suffix.lower() == ".pdf"),
         "processed_count": len(documents),
+        "excluded_count": len(errors),
         "chunk_count": chunk_count,
-        "database_updated": not errors,
+        "database_updated": chunk_count is not None,
         "database_path": str(database_path),
         "errors": errors,
         "review_warnings": warnings,
